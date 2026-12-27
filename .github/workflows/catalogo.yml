@@ -1,0 +1,42 @@
+name: Atualizar catálogo de TV
+"on":
+  workflow_dispatch:
+  schedule:
+    - cron: '23 */6 * * *'
+  push:
+    branches: [master]
+    paths:
+      - '*.m3u8'
+      - 'catalogo/gerar.py'
+      - 'catalogo/test_gerar.py'
+      - '.github/workflows/catalogo.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: catalogo-mickagooltv
+  cancel-in-progress: false
+
+jobs:
+  catalogo:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Conferir ordem, integridade e opções de reprodução
+        run: python3 -m unittest discover -s catalogo -v
+      - name: Organizar as nove fontes sem acessar os servidores de mídia
+        run: python3 -u catalogo/gerar.py
+      - name: Publicar somente os arquivos gerados no catálogo
+        run: |
+          git diff --exit-code --quiet -- '*.m3u8'
+          git add -- catalogo/README.md catalogo/tv-aberta.m3u catalogo/canais.m3u catalogo/listas/*.m3u
+          if git diff --cached --quiet; then
+            echo 'Catálogo em dia.'
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Atualizar a grade e as nove playlists do catálogo'
+          git push origin HEAD:master
