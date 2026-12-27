@@ -8,6 +8,7 @@ import tempfile
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -73,6 +74,58 @@ def campos(bloco):
     titulo = linha[virgula.end():] if virgula else b''
     return (normalizar(grupo[1].decode('utf-8', 'replace')) if grupo else '',
             titulo.decode('utf-8', 'replace').strip())
+
+
+# Classificação etária, sozinha, não define pornografia. A regra só atua
+# nos metadados da playlist e nunca tenta abrir o sinal.
+ABA_EXPLICITA = re.compile(
+    r'\b(?:xxx|porno|porn|pornografia|pornograficos?|pornograficas?|onlyfans|hentai)\b'
+)
+ABA_CANAIS_ADULTOS = re.compile(
+    r'(?:(?:canais?|canal|tv|live|br) )?adultos?(?: 18)?(?: hetero| lgbt)?'
+)
+GENEROS = re.compile(r'\b(?:terror|horror|suspense|thriller|medo|adult swim)\b')
+MARCA_EXPLICITA = re.compile(
+    r'^(?:(?:br|bra|brasil|canal|tv|18|24h) )*'
+    r'(?:my ?cam ?tv|sexy ?hot|sextreme|sex ?prive|playboy tv|brazzers|pornhub|'
+    r'redlight hd|hot dorcel|dorcel tv|private tv|hustler tv|xvideos|onlyfans|'
+    r'porno(?:grafia)?|xxx 18|xxx adulto|adulto [0-9]+)\b'
+)
+MARCA_TV = re.compile(
+    r'(?:playboy|venus|sex zone|sex hot|brasileirinhas)(?: (?:tv|sd|hd|fhd|4k|h ?265|[0-9]+))*'
+)
+NOME_TVG = re.compile(rb'\btvg-name\s*=\s*"([^"]*)"',re.I)
+EXTGRP = re.compile(rb'^#EXTGRP:\s*([^\r\n]*)',re.I|re.M)
+
+
+@lru_cache(maxsize=4096)
+def nome_grupo(valor):
+    return normalizar(valor.decode('utf-8','replace'))
+
+
+def grupo_bloco(bloco):
+    g = GRUPO.search(bloco.partition(b'\n')[0])
+    if not g or not g[1].strip():
+        g = EXTGRP.search(bloco)
+    return nome_grupo(g[1]) if g else ''
+
+
+def pornografia(bloco,grupo,tv):
+    if ABA_EXPLICITA.search(grupo) and not re.search(r'\b(?:colecao|franquia|trilogia) xxx\b',grupo):
+        return True
+    aba = bool(ABA_CANAIS_ADULTOS.fullmatch(grupo))
+    if not (tv or aba or not grupo or grupo in ('outros','variedades','geral','sem categoria','diversos')):
+        return False
+    titulo = normalizar(campos(bloco)[1])
+    tvg = NOME_TVG.search(bloco.partition(b'\n')[0])
+    nomes = [titulo]
+    if tvg:
+        nomes.append(normalizar(tvg[1].decode('utf-8','replace')))
+    if any(MARCA_EXPLICITA.match(n) or MARCA_TV.fullmatch(n) for n in nomes):
+        return True
+    if GENEROS.search(grupo) or any(GENEROS.search(n) for n in nomes):
+        return False
+    return aba
 
 
 def rede(grupo, nome):
@@ -204,9 +257,14 @@ def conferir(path, antes):
     with path.open('rb') as f:
         blocos = ler(f)
         next(blocos)
-        depois = Counter(conteudo(b) for b in blocos)
+        depois = Counter()
+        for b in blocos:
+            grupo = grupo_bloco(b)
+            if pornografia(b,grupo,TV.match(grupo)):
+                raise ValueError('Canal explícito ainda presente na saída')
+            depois[conteudo(b)] += 1
     if antes != depois:
-        raise ValueError(f'{path.name} não preservou todas as entradas da origem')
+        raise ValueError(f'{path.name} não preservou todas as entradas autorizadas')
     return depois.total()
 
 
@@ -216,6 +274,11 @@ def gerar(root, destino):
     if destino.resolve() in [(root/nome).resolve() for nome in FONTES]:
         raise ValueError('A saída deve ser separada das origens.')
     antes = Counter()
+    retiradas = Counter()
+    revisar = Counter()
+    preservados = 0
+    verificar_nomes = Counter()
+    recebidas = 0
     abertos = []
     with tempfile.TemporaryDirectory(dir=destino.parent) as pasta, \
             tempfile.TemporaryFile() as outros, tempfile.TemporaryFile() as restante:
@@ -226,10 +289,20 @@ def gerar(root, destino):
                 next(blocos)  # Um único cabeçalho para a lista final.
                 for b in blocos:
                     total += 1
+                    grupo = grupo_bloco(b)
+                    tv = nome.startswith('Só-Canais') or (GRUPO.search(b.partition(b'\n')[0]) and TV.match(grupo))
+                    if pornografia(b,grupo,tv):
+                        retiradas[grupo or 'sem grupo'] += 1
+                        continue
+                    if GENEROS.search(grupo):
+                        preservados += 1
+                    if re.search(r'\b(?:adultos?|adults?|xxx|sex|eroticos?|eroticas?|privacy|18)\b',grupo):
+                        revisar[grupo] += 1
                     antes[conteudo(b)] += 1
-                    g = GRUPO.search(b.partition(b'\n')[0])
-                    tv = nome.startswith('Só-Canais') or (g and TV.match(normalizar(g[1].decode('utf-8','replace'))))
                     if tv:
+                        titulo = campos(b)[1]
+                        if re.search(r'\b(?:xxx|porn\w*|adultos?|sexy|hentai|onlyfans|mycamtv)\b',normalizar(titulo)):
+                            verificar_nomes[grupo] += 1
                         canal = classificar(b,nome,*campos(b))
                         if canal:
                             abertos.append(canal)
@@ -238,6 +311,7 @@ def gerar(root, destino):
                     arquivo.write(b if b.endswith(b'\n') else b+b'\n')
                 if not total:
                     raise ValueError(f'{nome} sem entradas. A publicação anterior permanece disponível.')
+                recebidas += total
                 print(f'{nome} | {total} entradas',flush=True)
         if not abertos:
             raise ValueError('Grade aberta não reconhecida. A publicação anterior permanece disponível.')
@@ -249,6 +323,12 @@ def gerar(root, destino):
                 origem.seek(0)
                 shutil.copyfileobj(origem,saida)
         quantidade = conferir(novo,antes)
+        if quantidade + retiradas.total() != recebidas:
+            raise ValueError('Contagem das nove fontes divergente')
+        print(f'Retiradas por grupo | {dict(retiradas)}')
+        print(f'Outros grupos de canais a conferir | {dict(verificar_nomes)}')
+        print(f'Outras classificações mantidas | {dict(revisar)}')
+        print(f'{recebidas} lidas | {retiradas.total()} retiradas | {preservados} nas categorias de terror e suspense')
         novo.replace(destino)
         print(f'{len(FONTES)} playlists | {len(abertos)} abertas | {quantidade} entradas conferidas')
         return quantidade
