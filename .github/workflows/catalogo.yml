@@ -1,4 +1,4 @@
-name: Atualizar catálogo de TV
+name: MickagoolTV • lista única
 "on":
   workflow_dispatch:
   schedule:
@@ -16,27 +16,61 @@ permissions:
 
 concurrency:
   group: catalogo-mickagooltv
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   catalogo:
     if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v6
-      - name: Conferir ordem, integridade e opções de reprodução
-        run: python3 -m unittest discover -s catalogo -v
-      - name: Organizar as nove fontes sem acessar os servidores de mídia
-        run: python3 -u catalogo/gerar.py
-      - name: Publicar somente os arquivos gerados no catálogo
+      - name: Ler só o gerador e as playlists desta revisão
         run: |
-          git diff --exit-code --quiet -- '*.m3u8'
-          git add -- catalogo/README.md catalogo/tv-aberta.m3u catalogo/canais.m3u catalogo/listas/*.m3u
-          if git diff --cached --quiet; then
-            echo 'Catálogo em dia.'
+          python3 - <<'PY'
+          import concurrent.futures, json, os, subprocess
+          from pathlib import Path
+          from urllib.parse import quote
+          repo=os.environ['GITHUB_REPOSITORY']
+          rev=os.environ['GITHUB_SHA']
+          dados=json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/git/trees/{rev}?recursive=1']))
+          def obter(item):
+              nome=item['path']
+              path=Path(nome)
+              path.parent.mkdir(parents=True,exist_ok=True)
+              fmt=quote(nome)
+              def correto():
+                  return path.stat().st_size==item['size'] and subprocess.check_output(['git','hash-object',nome],text=True).strip()==item['sha']
+              url=f'https://raw.githubusercontent.com/{repo}/{rev}/{fmt}'
+              with path.open('wb') as f:
+                  ok=subprocess.run(['curl','-fsSL','--retry','1',url],stdout=f).returncode==0
+              if not ok or not correto():
+                  with path.open('wb') as f:
+                      subprocess.run(['gh','api','-H','Accept: application/vnd.github.raw+json',f'repos/{repo}/contents/{fmt}?ref={rev}'],stdout=f,check=True)
+              if not correto(): raise ValueError('Arquivo incompleto na revisão')
+          alvos=[item for item in dados['tree'] if item['path'] in ('catalogo/gerar.py','catalogo/test_gerar.py') or ('/' not in item['path'] and item['path'].endswith('.m3u8'))]
+          with concurrent.futures.ThreadPoolExecutor(4) as pool:
+              list(pool.map(obter,alvos))
+          PY
+      - name: Unir e conferir as nove listas
+        run: |
+          python3 -m unittest discover -s catalogo -v
+          python3 -u catalogo/gerar.py "$RUNNER_TEMP/MickagoolTV.m3u"
+      - name: Publicar o M3U somente quando o conteúdo mudar
+        run: |
+          arquivo="$RUNNER_TEMP/MickagoolTV.m3u"
+          hash="$(sha256sum "$arquivo" | cut -d ' ' -f1)"
+          bytes="$(stat -c %s "$arquivo")"
+          anterior="$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq 'map(select(.draft == false and .prerelease == false)) | .[0].body // ""')"
+          if [[ "$anterior" == *"$hash"* ]]; then
+            echo 'O link da playlist já está atualizado.'
             exit 0
           fi
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit -m 'Atualizar a grade e as nove playlists do catálogo'
-          git push origin HEAD:master
+          atual="$(gh api "repos/$GITHUB_REPOSITORY/branches/master" --jq '.commit.sha')"
+          test "$atual" = "$GITHUB_SHA"
+          tag="catalogo-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          gh release create "$tag" "$arquivo" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "MickagoolTV • $(date -u +%F)" \
+            --notes "Playlist única com as nove fontes e TV aberta no início. SHA-256 $hash"
+          publicado="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq '.assets[] | select(.name == "MickagoolTV.m3u" and .state == "uploaded") | .size')"
+          test "$publicado" = "$bytes"

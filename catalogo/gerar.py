@@ -11,18 +11,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-RAW = 'https://raw.githubusercontent.com/Mickagool/Mickagooltv/master/catalogo/'
-FONTES = {
-    'Canais.m3u8': '01-canais.m3u',
-    'CanaisBR01.m3u8': '02-canais-br01.m3u',
-    'CanaisBR02.m3u8': '03-canais-br02.m3u',
-    'CanaisBR03.m3u8': '04-canais-br03.m3u',
-    'CanaisBR04.m3u8': '05-canais-br04.m3u',
-    'Só-Canais.m3u8': '06-so-canais.m3u',
-    'Só-Canais (2).m3u8': '07-so-canais-2.m3u',
-    'Filmes-Series.m3u8': '08-filmes-series.m3u',
-    'Filmes-Series-2.m3u8': '09-filmes-series-2.m3u',
-}
+FONTES = (
+    'Canais.m3u8', 'CanaisBR01.m3u8', 'CanaisBR02.m3u8', 'CanaisBR03.m3u8',
+    'CanaisBR04.m3u8', 'Só-Canais.m3u8', 'Só-Canais (2).m3u8',
+    'Filmes-Series.m3u8', 'Filmes-Series-2.m3u8',
+)
 # Desempate entre anúncios equivalentes. Todas as versões ficam na grade.
 ORDEM_FONTE = ('Só-Canais.m3u8', 'CanaisBR03.m3u8', 'Canais.m3u8',
                'CanaisBR02.m3u8', 'Só-Canais (2).m3u8', 'CanaisBR04.m3u8',
@@ -217,99 +210,50 @@ def conferir(path, antes):
     return depois.total()
 
 
-def processar(path, copia, todos, restantes, inventario):
-    abertos = []
+def gerar(root, destino):
+    """Reúne as nove fontes. Nenhum identificador ou endereço é deduplicado."""
+    destino = Path(destino)
+    if destino.resolve() in [(root/nome).resolve() for nome in FONTES]:
+        raise ValueError('A saída deve ser separada das origens.')
     antes = Counter()
-    ao_vivo = 0
-    with path.open('rb') as original, tempfile.TemporaryFile() as outros:
-        blocos = ler(original)
-        cabecalho = next(blocos)
-        for b in blocos:
-            chave = conteudo(b)
-            antes[chave] += 1
-            linha = b.partition(b'\n')[0]
-            g = GRUPO.search(linha)
-            # Não interpreta títulos de filmes ou episódios como nomes de emissoras.
-            tv = path.name.startswith('Só-Canais') or (g and TV.match(normalizar(g[1].decode('utf-8','replace'))))
-            if tv:
-                ao_vivo += 1
-                inventario[chave] += 1
-                canal = classificar(b,path.name,*campos(b))
-                if canal:
-                    abertos.append(canal)
-                    continue
-                restantes.write(b if b.endswith(b'\n') else b+b'\n')
-            outros.write(b)
-        if not antes:
-            raise ValueError(f'{path.name} sem entradas. Mantida a publicação anterior.')
-        with copia.open('wb') as f:
-            f.write(cabecalho)
-            organizar(abertos,f)
-            outros.seek(0)
-            shutil.copyfileobj(outros,f)
-    total = conferir(copia,antes)
-    todos.extend(abertos)
-    print(f'{path.name} | {total} entradas | {len(abertos)} abertas | endereços conferidos',flush=True)
-    return total,ao_vivo,len(abertos)
-
-
-def indice(linhas,abertos,ao_vivo):
-    def numero(n):
-        return f'{n:,}'.replace(',','.')
-    out = [
-        '# Mickagool TV', '',
-        'No aplicativo de IPTV, escolha **Adicionar lista por URL** e cole o link da lista desejada.', '',
-        f'**[TV aberta]({RAW}tv-aberta.m3u)** · {numero(abertos)} opções, incluindo as reservas. '
-        'Globo, SBT, Record e Band ficam juntas no início. As alternativas de Pernambuco vêm na seção seguinte.', '',
-        f'**[Canais reunidos]({RAW}canais.m3u)** · {numero(ao_vivo)} entradas de TV. '
-        'Começa com a mesma grade e continua com os demais grupos de canais.', '',
-        '## Nove listas completas', '',
-        'Cada link abre uma playlist direta. As versões com TV aberta recebem a grade no começo. '
-        'Os demais itens seguem na ordem original.', '',
-        '| Playlist | Entradas | TV aberta |',
-        '| --- | ---: | ---: |',
-    ]
-    for nome,(total,_,quantidade) in linhas.items():
-        out.append(f'| [{nome}]({RAW}listas/{FONTES[nome]}) | {numero(total)} | {numero(quantidade)} |')
-    out.extend(['', 'Os números contam entradas, incluindo sinais repetidos e qualidades alternativas. '
-                'Canais e CanaisBR01 permanecem independentes mesmo quando o conteúdo coincide.', '',
-                'A [atualização](https://github.com/Mickagool/Mickagooltv/actions/workflows/catalogo.yml) '
-                'lê as nove fontes da raiz após alterações, a cada seis horas ou por acionamento manual. '
-                'Ela confere endereços e opções de reprodução sem acessar os servidores. '
-                'Um endereço novo entra quando a lista de origem é atualizada.', ''])
-    return '\n'.join(out)
-
-
-def gerar(root=ROOT):
-    destino = root/'catalogo'
-    destino.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryFile() as restantes:
-        tmp = Path(d)
-        (tmp/'listas').mkdir()
-        todos,linhas,inventario = [],{},Counter()
-        for entrada,saida in FONTES.items():
-            linhas[entrada] = processar(root/entrada,tmp/'listas'/saida,todos,restantes,inventario)
-        if not todos:
-            raise ValueError('Nenhum canal aberto reconhecido. Mantida a grade anterior.')
-        aberta = tmp/'tv-aberta.m3u'
-        tv = tmp/'canais.m3u'
-        with aberta.open('wb') as f:
-            f.write(b'#EXTM3U\n')
-            organizar(todos,f)
-        conferir(aberta,Counter(conteudo(c.bloco) for c in todos))
-        with tv.open('wb') as f, aberta.open('rb') as inicio:
-            shutil.copyfileobj(inicio,f)
-            restantes.seek(0)
-            shutil.copyfileobj(restantes,f)
-        qtd = conferir(tv,inventario)
-        (tmp/'README.md').write_text(indice(linhas,len(todos),qtd),encoding='utf-8')
-        # Só o catálogo gerado recebe arquivos após a conferência das nove fontes.
-        (destino/'listas').mkdir(exist_ok=True)
-        for arquivo in tmp.rglob('*'):
-            if arquivo.is_file():
-                shutil.copyfile(arquivo,destino/arquivo.relative_to(tmp))
-        print(f'{len(linhas)} playlists | {len(todos)} abertas | {qtd} canais com alternativas')
+    abertos = []
+    with tempfile.TemporaryDirectory(dir=destino.parent) as pasta, \
+            tempfile.TemporaryFile() as outros, tempfile.TemporaryFile() as restante:
+        for nome in FONTES:
+            total = 0
+            with (root/nome).open('rb') as entrada:
+                blocos = ler(entrada)
+                next(blocos)  # Um único cabeçalho para a lista final.
+                for b in blocos:
+                    total += 1
+                    antes[conteudo(b)] += 1
+                    g = GRUPO.search(b.partition(b'\n')[0])
+                    tv = nome.startswith('Só-Canais') or (g and TV.match(normalizar(g[1].decode('utf-8','replace'))))
+                    if tv:
+                        canal = classificar(b,nome,*campos(b))
+                        if canal:
+                            abertos.append(canal)
+                            continue
+                    arquivo = outros if tv else restante
+                    arquivo.write(b if b.endswith(b'\n') else b+b'\n')
+                if not total:
+                    raise ValueError(f'{nome} sem entradas. A publicação anterior permanece disponível.')
+                print(f'{nome} | {total} entradas',flush=True)
+        if not abertos:
+            raise ValueError('Grade aberta não reconhecida. A publicação anterior permanece disponível.')
+        novo = Path(pasta)/'MickagoolTV.m3u'
+        with novo.open('wb') as saida:
+            saida.write(b'#EXTM3U\n')
+            organizar(abertos,saida)
+            for origem in outros,restante:
+                origem.seek(0)
+                shutil.copyfileobj(origem,saida)
+        quantidade = conferir(novo,antes)
+        novo.replace(destino)
+        print(f'{len(FONTES)} playlists | {len(abertos)} abertas | {quantidade} entradas conferidas')
+        return quantidade
 
 
 if __name__=='__main__':
-    gerar()
+    import sys
+    gerar(ROOT,Path(sys.argv[1]))
